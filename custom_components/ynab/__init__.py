@@ -1,6 +1,5 @@
 """YNAB Integration."""
 
-import json
 import logging
 import os
 from datetime import date, timedelta
@@ -11,7 +10,8 @@ import voluptuous as vol
 from homeassistant.const import CONF_API_KEY
 from homeassistant.helpers import discovery
 from homeassistant.util import Throttle
-from ynab_sdk import YNAB
+
+import ynab
 
 from .const import (
     CONF_NAME,
@@ -106,7 +106,9 @@ class YnabData:
         self.categories = config[DOMAIN].get("categories")
         self.accounts = config[DOMAIN].get("accounts")
 
-        self.ynab = None
+        self.plans_api = ynab.PlansApi(
+            ynab.ApiClient(ynab.Configuration(access_token=self.api_key))
+        )
         self.all_budgets = None
         self.get_all_budgets = None
         self.raw_budget = None
@@ -116,27 +118,23 @@ class YnabData:
     async def update_data(self):
         """Update data."""
 
-        # setup YNAB API
-        await self.request_import()
-
-        self.ynab = YNAB(self.api_key)
         self.all_budgets = await self.hass.async_add_executor_job(
-            self.ynab.budgets.get_budgets
+            self.plans_api.get_plans
         )
         self.raw_budget = await self.hass.async_add_executor_job(
-            self.ynab.budgets.get_budget, self.budget
+            self.plans_api.get_plan_by_id, self.budget
         )
 
         # get budget summary
-        self.get_all_budgets = self.all_budgets.data.budgets
+        self.get_all_budgets = self.all_budgets.data.plans
         if self.get_all_budgets:
             _LOGGER.debug("Found %s budgets", len(self.get_all_budgets))
             for budget in self.get_all_budgets:
                 _LOGGER.debug("Budget name: %s - id: %s", budget.name, budget.id)
         else:
-            _LOGGER.errors("Unable to retrieve budgets summary")
+            _LOGGER.error("Unable to retrieve budgets summary")
 
-        self.get_data = self.raw_budget.data.budget
+        self.get_data = self.raw_budget.data.plan
         _LOGGER.debug("Retrieving data from budget id: %s", self.get_data.id)
 
         # get to be budgeted data
@@ -201,7 +199,7 @@ class YnabData:
 
         # get current month data
         for month in self.get_data.months:
-            if month.month != date.today().strftime("%Y-%m-01"):
+            if month.month != date.today().replace(day=1):
                 continue
 
             # budgeted
@@ -255,41 +253,6 @@ class YnabData:
                     [category.name, category.balance / 1000, category.budgeted / 1000],
                 )
 
-    async def request_import(self):
-        """Force transaction import."""
-
-        import_endpoint = (
-            f"{DEFAULT_API_ENDPOINT}/budgets/{self.budget}/transactions/import"
-        )
-        headers = {
-            "accept": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
-
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.post(url=import_endpoint) as response:
-                    if response.status in [200, 201]:
-                        response_data = json.loads(await response.text())
-
-                        _LOGGER.debug(
-                            "Imported transactions: %s",
-                            len(response_data["data"]["transaction_ids"]),
-                        )
-                        _LOGGER.debug("API Stats: %s", response.headers["X-Rate-Limit"])
-
-                        if len(response_data["data"]["transaction_ids"]) > 0:
-                            _event_topic = DOMAIN + "_event"
-                            _event_data = {
-                                "transactions_imported": len(
-                                    response_data["data"]["transaction_ids"]
-                                )
-                            }
-                            self.hass.bus.async_fire(_event_topic, _event_data)
-
-        except Exception as error:  # pylint: disable=broad-except
-            _LOGGER.debug("Error encounted during forced import - %s", error)
-
 
 async def check_files(hass):
     """Return bool that indicates if all files are present."""
@@ -315,18 +278,20 @@ async def check_url():
     url = DEFAULT_API_ENDPOINT
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
-                if response.status == 200:
-                    _LOGGER.debug("Connection with YNAB established")
-                    result = True
-                else:
-                    _LOGGER.debug(
-                        "Connection with YNAB established, "
-                        "but wasnt able to communicate with API endpoint"
-                    )
-                    result = False
-    except Exception as error:  # pylint: disable=broad-except
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(url) as response,
+        ):
+            if response.status == 200:
+                _LOGGER.debug("Connection with YNAB established")
+                result = True
+            else:
+                _LOGGER.debug(
+                    "Connection with YNAB established, "
+                    "but wasnt able to communicate with API endpoint"
+                )
+                result = False
+    except Exception as error:  # noqa: BLE001
         _LOGGER.debug("Unable to establish connection with YNAB - %s", error)
         result = False
 
